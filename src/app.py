@@ -5,17 +5,25 @@ A super simple FastAPI application that allows students to view and sign up
 for extracurricular activities at Mergington High School.
 """
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Header, Request
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import RedirectResponse
+import base64
+import binascii
+import json
 import os
 from pathlib import Path
+import secrets
+from typing import Optional
 
 app = FastAPI(title="Mergington High School API",
               description="API for viewing and signing up for extracurricular activities")
 
-# Mount the static files directory
 current_dir = Path(__file__).parent
+teacher_file = current_dir / "teachers.json"
+active_sessions = {}
+
+# Mount the static files directory
 app.mount("/static", StaticFiles(directory=os.path.join(Path(__file__).parent,
           "static")), name="static")
 
@@ -88,9 +96,112 @@ def get_activities():
     return activities
 
 
+def load_teachers():
+    if not teacher_file.exists():
+        return {}
+
+    with teacher_file.open("r", encoding="utf-8") as file:
+        data = json.load(file)
+
+    teachers = data.get("teachers", {}) if isinstance(data, dict) else {}
+    if isinstance(teachers, list):
+        return {
+            teacher["username"]: teacher["password"]
+            for teacher in teachers
+            if "username" in teacher and "password" in teacher
+        }
+    if isinstance(teachers, dict):
+        normalized = {}
+        for username, credentials in teachers.items():
+            if isinstance(credentials, dict):
+                normalized[username] = credentials.get("password")
+            else:
+                normalized[username] = credentials
+        return normalized
+    return {}
+
+
+def verify_credentials(username: str, password: str) -> bool:
+    return load_teachers().get(username) == password
+
+
+async def get_login_payload(request: Request, username: Optional[str], password: Optional[str]):
+    if username is not None or password is not None:
+        return username, password
+
+    content_type = request.headers.get("content-type", "")
+    if "application/json" in content_type:
+        body = await request.json()
+        return body.get("username"), body.get("password")
+    if "application/x-www-form-urlencoded" in content_type:
+        try:
+            form = await request.form()
+            return form.get("username"), form.get("password")
+        except Exception:
+            return None, None
+    return None, None
+
+
+def require_teacher(
+    authorization: Optional[str] = None,
+    username: Optional[str] = None,
+    password: Optional[str] = None,
+):
+    if authorization:
+        scheme, _, credentials = authorization.partition(" ")
+        if scheme.lower() == "bearer" and credentials in active_sessions:
+            return
+        if scheme.lower() == "basic":
+            try:
+                decoded = base64.b64decode(credentials).decode("utf-8")
+                basic_username, basic_password = decoded.split(":", 1)
+                if verify_credentials(basic_username, basic_password):
+                    return
+            except (ValueError, UnicodeDecodeError, binascii.Error):
+                pass
+
+    if username is not None and password is not None:
+        if verify_credentials(username, password):
+            return
+
+    raise HTTPException(status_code=401, detail="Teacher authentication required")
+
+
+@app.post("/login")
+async def login(
+    request: Request,
+    username: Optional[str] = None,
+    password: Optional[str] = None,
+):
+    username, password = await get_login_payload(request, username, password)
+    if not username or not password or not verify_credentials(username, password):
+        raise HTTPException(status_code=401, detail="Invalid username or password")
+
+    token = secrets.token_urlsafe(32)
+    active_sessions[token] = username
+    return {"token": token, "username": username}
+
+
+@app.post("/logout")
+def logout(authorization: Optional[str] = Header(default=None)):
+    if authorization:
+        scheme, _, token = authorization.partition(" ")
+        if scheme.lower() == "bearer":
+            active_sessions.pop(token, None)
+    return {"message": "Logged out"}
+
+
 @app.post("/activities/{activity_name}/signup")
-def signup_for_activity(activity_name: str, email: str):
+def signup_for_activity(
+    activity_name: str,
+    email: str,
+    authorization: Optional[str] = Header(default=None),
+    username: Optional[str] = None,
+    password: Optional[str] = None,
+):
     """Sign up a student for an activity"""
+    require_teacher(authorization, username, password)
+
     # Validate activity exists
     if activity_name not in activities:
         raise HTTPException(status_code=404, detail="Activity not found")
@@ -111,8 +222,16 @@ def signup_for_activity(activity_name: str, email: str):
 
 
 @app.delete("/activities/{activity_name}/unregister")
-def unregister_from_activity(activity_name: str, email: str):
+def unregister_from_activity(
+    activity_name: str,
+    email: str,
+    authorization: Optional[str] = Header(default=None),
+    username: Optional[str] = None,
+    password: Optional[str] = None,
+):
     """Unregister a student from an activity"""
+    require_teacher(authorization, username, password)
+
     # Validate activity exists
     if activity_name not in activities:
         raise HTTPException(status_code=404, detail="Activity not found")
